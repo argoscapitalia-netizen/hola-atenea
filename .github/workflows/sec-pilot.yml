@@ -1,0 +1,55 @@
+name: SEC public data pilot
+on:
+  push:
+    branches: [lab/sec-edgar-pilot]
+    paths: ['.github/workflows/sec-pilot.yml']
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download and inspect public SEC archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --max-time 90 --user-agent 'Public financial data research contact: https://github.com/argoscapitalia-netizen/hola-atenea' https://www.sec.gov/files/dera/data/financial-statement-data-sets/2010q2.zip -o sec.zip
+          python - <<'PY'
+          import zipfile,csv,io,hashlib,json,collections
+          from datetime import datetime
+          out={'source':'https://www.sec.gov/files/dera/data/financial-statement-data-sets/2010q2.zip','sha256':hashlib.sha256(open('sec.zip','rb').read()).hexdigest()}
+          with zipfile.ZipFile('sec.zip') as z:
+              assert z.testzip() is None
+              out['crc_ok']=True
+              def rows(n):
+                  return csv.DictReader(io.TextIOWrapper(z.open(n+'.txt'),encoding='utf-8',errors='strict'),delimiter='\t')
+              subs=list(rows('sub'))
+              out['filings']=len(subs)
+              out['companies']=len({r['cik'] for r in subs})
+              out['forms']=dict(collections.Counter(r['form'] for r in subs))
+              eligible={r['adsh']:r for r in subs if r['form'] in ('10-Q','10-K') and r['filed'] and r['accepted']}
+              out['eligible_filings']=len(eligible)
+              out['filing_date_range']=[min(r['filed'] for r in eligible.values()),max(r['filed'] for r in eligible.values())]
+              out['accepted_date_mismatch']=sum(r['accepted'][:10].replace('-','')!=r['filed'] for r in eligible.values())
+              tags={(r['tag'],r['version']):r for r in rows('tag')}
+              out['tag_count']=len(tags)
+              out['presentation_rows']=sum(1 for r in rows('pre'))
+              counts=collections.Counter()
+              usable=collections.Counter()
+              selected={'Revenues','SalesRevenueNet','NetIncomeLoss','NetCashProvidedByUsedInOperatingActivities','LongTermDebt','LongTermDebtNoncurrent'}
+              for r in rows('num'):
+                  counts['all']+=1
+                  if r['adsh'] in eligible and r['tag'] in selected and r['uom']=='USD' and not r['coreg'] and r['value'] and (r['tag'],r['version']) in tags:
+                      if r['ddate']<=eligible[r['adsh']]['filed']:
+                          usable[r['tag']+'|qtrs='+r['qtrs']]+=1
+              out['numeric_rows']=counts['all']
+              out['candidate_observations']=dict(usable)
+          print(json.dumps(out,indent=2))
+          open('sec-pilot.json','w').write(json.dumps(out,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sec-pilot-evidence
+          path: sec-pilot.json
+          retention-days: 7
